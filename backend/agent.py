@@ -512,27 +512,6 @@ class GenericAgent:
         return self.middleware[0].get_summary() if self.middleware else None
 
 
-def get_chinese_system_prompt() -> str:
-    return """你是一位多功能 AI 助手，擅长使用各种工具为用户提供帮助。
-
-## 可用技能
-- **旅行规划**: 协调票务查询和地图导航，提供完整的旅行计划
-- **火车票查询**: 12306 实时余票查询，支持高铁/动车/普速列车
-- **地图服务**: 高德地图位置搜索、路线规划、周边查询
-
-## 工具使用规则
-1. 按需调用
-2. 参数完整
-3. 使用完整工具名
-4. 解释结果
-5. 错误处理
-
-## 回答要求
-1. 使用中文回答
-2. 清晰、准确、有帮助
-"""
-
-
 def create_agent(
     api_key: str,
     tools: List[BaseTool],
@@ -546,7 +525,7 @@ def create_agent(
     return GenericAgent(
         api_key=api_key,
         tools=tools,
-        system_prompt=system_prompt or get_chinese_system_prompt(),
+        system_prompt=system_prompt,
         enable_monitor=enable_monitor,
         model_provider=model_provider,
         model_name=model_name,

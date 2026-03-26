@@ -212,11 +212,22 @@ def build_input_messages(
     user_input: str,
     conversation_history: list[ConversationMessage],
 ) -> list[dict]:
-    """构建输入消息列表"""
+    """构建输入消息列表（支持渐进式技能加载）"""
     from skill_loader import get_skill_loader
 
     skill_loader = get_skill_loader()
-    system_prompt = skill_loader.generate_system_prompt()
+
+    # 检测用户输入需要的技能
+    detected_skills = skill_loader.detect_skills_from_input(user_input)
+
+    # 生成渐进式 system prompt
+    if detected_skills:
+        logger.info(f"检测到需要的技能：{detected_skills}")
+        system_prompt = skill_loader.generate_progressive_prompt(
+            user_input=user_input, loaded_skills=[]
+        )
+    else:
+        system_prompt = skill_loader.generate_system_prompt()
 
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend([msg.model_dump() for msg in conversation_history])
