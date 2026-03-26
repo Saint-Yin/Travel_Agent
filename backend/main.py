@@ -5,21 +5,74 @@ FastAPI 后端服务
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from langchain_core.runnables import RunnableConfig
 
 from config import get_settings, settings
-from backend.schemas import ConversationMessage
+from schemas import ConversationMessage
 from agent_manager import AgentManager
-from monitor_handler import WSMonitor
 from logger import get_logger
 
 # 初始化日志
 logger = get_logger(__name__)
+
+
+def format_messages_for_log(messages) -> list[str]:
+    """格式化消息列表为易读的日志格式
+
+    Args:
+        messages: LangChain 消息列表
+
+    Returns:
+        格式化后的字符串列表
+    """
+    formatted = []
+
+    for msg in messages:
+        msg_type = type(msg).__name__
+        content = getattr(msg, "content", "")
+
+        # 映射消息类型到简短前缀
+        type_prefix_map = {
+            "SystemMessage": "sys",
+            "HumanMessage": "user",
+            "AIMessage": "assistant",
+            "ToolMessage": "tool",
+        }
+
+        prefix = type_prefix_map.get(msg_type, msg_type.lower().replace("message", ""))
+
+        # 处理特殊字符
+        if isinstance(content, str):
+            # 替换转义字符
+            content = content.replace("\\n", "\n")
+            content = content.replace("\\t", "\t")
+            content = content.replace("\\r", "\r")
+            content = content.replace('\\"', '"')
+            content = content.replace("\\\\", "\\")
+        elif isinstance(content, list):
+            # 处理列表形式的 content（如 ToolMessage）
+            content_parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    content_parts.append(str(item.get("text", item)))
+                else:
+                    content_parts.append(str(item))
+            content = "\n".join(content_parts)
+
+        # 截断过长的内容
+        if len(content) > 1000:
+            content = content[:1000] + "..."
+
+        formatted.append(f"{prefix}: {content}")
+
+    return formatted
 
 
 @asynccontextmanager
@@ -69,23 +122,6 @@ def register_routes(app: FastAPI) -> None:
     app.get("/")(root)
     app.get("/api/health")(health_check)
     app.websocket("/ws")(websocket_endpoint)
-
-    # 挂载静态文件
-    mount_static_files(app)
-
-
-def mount_static_files(app: FastAPI) -> None:
-    """挂载前端静态文件"""
-    backend_dir = Path(__file__).parent
-    frontend_dist = backend_dir.parent / "frontend" / "dist"
-
-    if frontend_dist.exists():
-        app.mount(
-            "/",
-            StaticFiles(directory=str(frontend_dist), html=True),
-            name="static",
-        )
-        logger.info(f"已挂载前端静态文件：{frontend_dist}")
 
 
 async def root() -> dict:
@@ -177,9 +213,12 @@ def build_input_messages(
     conversation_history: list[ConversationMessage],
 ) -> list[dict]:
     """构建输入消息列表"""
-    from skill_loader import SYSTEM_PROMPT
+    from skill_loader import get_skill_loader
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    skill_loader = get_skill_loader()
+    system_prompt = skill_loader.generate_system_prompt()
+
+    messages = [{"role": "system", "content": system_prompt}]
     messages.extend([msg.model_dump() for msg in conversation_history])
     messages.append({"role": "user", "content": user_input})
 
@@ -194,27 +233,74 @@ async def execute_and_stream(
     user_input: str,
 ) -> None:
     """执行 Agent 并流式传输结果"""
-    monitor = WSMonitor(show_console=False)
     logger.info(f"开始流式执行 Agent... (历史消息数：{len(conversation_history)})")
 
     try:
-        final_content = None
-        event_count = 0
+        # 创建事件回调
+        async def send_event(event):
+            """发送事件到 WebSocket"""
+            try:
+                logger.info(f"发送事件：{event.get('type')}")
+                await websocket.send_json(event)
+            except Exception as e:
+                logger.error(f"发送事件失败：{e}")
 
-        async for event in monitor.stream(
-            agent=agent.agent,
-            input_data={"messages": input_messages},
-            config={"recursion_limit": settings.RECURSION_LIMIT},
-        ):
-            await websocket.send_json(event)
-            event_count += 1
+        # 为当前请求设置事件回调
+        if hasattr(agent, "middleware"):
+            logger.info(f"Agent middleware 数量：{len(agent.middleware)}")
+            for mw in agent.middleware:
+                if hasattr(mw, "_event_callback"):
+                    logger.info(f"设置事件回调：{type(mw).__name__}")
+                    mw._event_callback = send_event
+                    # 重置计数器
+                    if hasattr(mw, "_llm_call_count"):
+                        mw._llm_call_count = 0
+                    if hasattr(mw, "_tool_call_count"):
+                        mw._tool_call_count = 0
+                else:
+                    logger.warning(
+                        f"Middleware 没有 _event_callback 属性：{type(mw).__name__}"
+                    )
+        else:
+            logger.warning("Agent 没有 middleware 属性")
 
-            if event.get("type") == "complete" and event.get("final_content"):
-                final_content = event["final_content"]
+        config: RunnableConfig = {"recursion_limit": settings.RECURSION_LIMIT}
 
-        logger.info(f"Agent 执行完成，共 {event_count} 个事件")
+        result = await agent.graph.ainvoke({"messages": input_messages}, config=config)
 
-        # 处理最终结果
+        messages_result = result.get("messages", [])
+        logger.debug(f"Agent 执行结果消息数：{len(messages_result)}")
+
+        # 格式化消息日志
+        formatted_messages = format_messages_for_log(messages_result)
+        logger.info("📋 完整对话历史:")
+        for msg in formatted_messages:
+            logger.info(msg)
+
+        final_content = messages_result[-1].content if messages_result else None
+
+        logger.info(f"Agent 执行完成")
+
+        # 发送 complete 事件
+        if hasattr(agent, "middleware") and agent.middleware:
+            summary = (
+                agent.middleware[0].get_summary()
+                if hasattr(agent.middleware[0], "get_summary")
+                else {}
+            )
+            await websocket.send_json(
+                {
+                    "type": "complete",
+                    "timestamp": datetime.now().isoformat(),
+                    "llm_calls": summary.get("llm_calls", 0),
+                    "tool_calls": summary.get("tool_calls", 0),
+                    "total_tokens": summary.get("total_tokens", 0),
+                    "input_tokens": summary.get("input_tokens", 0),
+                    "output_tokens": summary.get("output_tokens", 0),
+                    "duration": summary.get("duration", 0),
+                }
+            )
+
         if final_content:
             await websocket.send_json(
                 {
@@ -224,7 +310,6 @@ async def execute_and_stream(
             )
             logger.info(f"发送最终结果，长度：{len(final_content)}")
 
-            # 更新对话历史
             update_conversation_history(
                 conversation_history=conversation_history,
                 user_input=user_input,

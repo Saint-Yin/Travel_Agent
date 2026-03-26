@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
 
-# 加载环境变量
 backend_dir = Path(__file__).parent
 root_dir = backend_dir.parent
 env_file = root_dir / ".env"
@@ -31,6 +30,7 @@ class AgentManager:
         if not self._initialized:
             self.agent_instance = None
             self.tools_manager = None
+            self.skill_loader = None
             self._initialized = True
 
     @classmethod
@@ -41,11 +41,7 @@ class AgentManager:
         return cls._instance
 
     async def initialize(self) -> bool:
-        """初始化 Agent（启动时调用）
-
-        Returns:
-            是否初始化成功
-        """
+        """初始化 Agent（启动时调用）"""
         if self.agent_instance is not None:
             logger.info("Agent 已经初始化")
             return True
@@ -67,12 +63,15 @@ class AgentManager:
     async def _initialize_agent(self) -> None:
         """初始化 Agent"""
         from mcp_tools import MCPToolsManager
-        from agent import create_travel_agent
-        from skill_loader import SYSTEM_PROMPT
+        from agent import create_agent
+        from skill_loader import get_skill_loader
 
         logger.info("初始化 Agent 实例...")
 
-        # 初始化工具（带错误处理）
+        self.skill_loader = get_skill_loader()
+        system_prompt = self.skill_loader.generate_system_prompt()
+        logger.info(f"系统提示词已加载，包含 {len(self.skill_loader.skills)} 个技能")
+
         try:
             self.tools_manager = MCPToolsManager()
             tools = await self.tools_manager.initialize()
@@ -81,17 +80,16 @@ class AgentManager:
             logger.warning(f"MCP 工具初始化失败：{e}，将使用无工具模式")
             tools = []
 
-        # 创建 Agent
         api_key = os.getenv("DEEPSEEK_API_KEY")
         if not api_key:
             logger.error("DEEPSEEK_API_KEY 未配置")
             raise ValueError("DEEPSEEK_API_KEY 未配置")
 
-        self.agent_instance = create_travel_agent(
+        self.agent_instance = create_agent(
             api_key=api_key,
             tools=tools or [],
-            system_prompt=SYSTEM_PROMPT,
-            enable_monitor=False,
+            system_prompt=system_prompt,
+            enable_monitor=True,
         )
         logger.info("Agent 实例创建完成")
 
@@ -103,4 +101,5 @@ class AgentManager:
         """重置 Agent 实例"""
         self.agent_instance = None
         self.tools_manager = None
+        self.skill_loader = None
         logger.info("Agent 实例已重置")
