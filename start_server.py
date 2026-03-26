@@ -25,13 +25,13 @@ sys.path.insert(0, str(backend_dir))
 sys.path.insert(0, str(src_dir))
 
 import uvicorn
-from config import settings
+from backend.config import settings
 
 if __name__ == "__main__":
     uvicorn.run(
         "backend.main:app",
         host=settings.HOST,
         port=settings.PORT,
-        reload=settings.DEBUG,
+        reload=True,
         log_level=settings.LOG_LEVEL.lower(),
     )
